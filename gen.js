@@ -17,10 +17,10 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const crypto = require('node:crypto');
 const { chromium } = require('playwright');
 const { loadCsv } = require('./lib/csv');
 const { parseArgs, usage, sleep } = require('./lib/cli');
+const { totp } = require('./lib/totp');
 
 // Kiro 控制台按 Kiro profile 所在区域分站: us-east-1 为 app.kiro.dev,eu-central-1 为 eu-central-1.app.kiro.dev
 // 默认按 csv 的 region 列选择,可用环境变量 KIRO_CONSOLE_URL 覆盖(Kiro profile 与 Identity Center 不在同一区域时)
@@ -102,18 +102,6 @@ function launch(user, headed) {
     ignoreDefaultArgs: ['--enable-automation'],
     args: ['--disable-blink-features=AutomationControlled', '--window-size=1280,900'],
   });
-}
-
-// TOTP(RFC 6238, SHA1, 6 位, 30 秒),密钥为 base32
-function totp(secretB32) {
-  const bits = secretB32.toUpperCase().replace(/[^A-Z2-7]/g, '')
-    .split('').map((c) => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(c).toString(2).padStart(5, '0')).join('');
-  const key = Buffer.from(bits.match(/.{8}/g).map((b) => parseInt(b, 2)));
-  const counter = Buffer.alloc(8);
-  counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30000)));
-  const h = crypto.createHmac('sha1', key).update(counter).digest();
-  const o = h[h.length - 1] & 0xf;
-  return String((h.readUInt32BE(o) & 0x7fffffff) % 1e6).padStart(6, '0');
 }
 
 // Kiro 登录页 -> 填 Start URL -> Identity Center 用户名/密码 -> (MFA) -> 授权 -> 回到控制台

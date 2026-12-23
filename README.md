@@ -6,9 +6,9 @@
 
 | 步骤 | 命令 | 读取的列 | 写入的列 |
 |---|---|---|---|
-| 1. 创建用户 | `node create-users.js users.csv` | `username` | `password`、`startUrl`、`region` |
+| 1. 创建用户 | `node create-users.js users.csv` | `username`(重跑时还读 `totpSecret`) | `password`、`startUrl`、`region`,自动注册 TOTP 时还有 `totpSecret` |
 | 2. 加入组 | `node add-to-group.js users.csv --group 组名` | `username` | `group` |
-| 3. 生成 Kiro API key | `node gen.js users.csv` | `username`、`password`、`startUrl`、`region` | `apiKey` |
+| 3. 生成 Kiro API key | `node gen.js users.csv` | `username`、`password`、`startUrl`、`region`、`totpSecret` | `apiKey` |
 
 三步都可以重复执行:已完成的行会跳过,失败的行重跑即可。
 
@@ -86,7 +86,7 @@ aws sso-admin list-instances          # 应列出 1 个实例,能看到 Identity
 在 IAM Identity Center 控制台 -> 设置 中确认:
 
 - **身份源**: 必须是 "Identity Center 目录"。如果是 Active Directory 或外部身份提供商,用户和密码需在对应系统里管理,本工具不适用
-- **多重身份验证(MFA)**: 设置 -> 身份验证 -> 多重身份验证 -> 配置,"如果用户尚未注册 MFA 设备" 一项需选 **允许他们登录**(Allow them to sign in)。选其它三项时,新用户首次登录会要求注册设备或收邮件验证码,脚本无法自动完成。详见 [AWS 文档](https://docs.aws.amazon.com/singlesignon/latest/userguide/how-to-configure-mfa-device-enforcement.html)
+- **多重身份验证(MFA)**: 设置 -> 身份验证 -> 多重身份验证 -> 配置,"如果用户尚未注册 MFA 设备" 一项选 **允许他们登录**(Allow them to sign in)或 **登录时要求注册 MFA 设备**(Require them to register an MFA device at sign in)。选后者时,第 1 步会在首次登录时自动注册一个验证器应用(TOTP),要求 IdC 允许 "Authenticator apps" 这种 MFA 类型。选 "邮件验证码" 或 "阻止登录" 时脚本无法自动完成。详见 [AWS 文档](https://docs.aws.amazon.com/singlesignon/latest/userguide/how-to-configure-mfa-device-enforcement.html)
 
 ### 5. 准备组和 Kiro 订阅(第 2、3 步需要)
 
@@ -122,7 +122,7 @@ user03,
 - [ ] `node --version` ≥ 18,`aws --version` 为 v2,已安装 Chrome,已 `npm install`
 - [ ] `export AWS_PROFILE=...` 和 `export AWS_REGION=...` 已设置
 - [ ] `aws sso-admin list-instances` 能列出实例
-- [ ] 身份源是 Identity Center 目录,MFA 设为"允许他们登录"
+- [ ] 身份源是 Identity Center 目录,MFA 设为"允许他们登录"或"登录时要求注册 MFA 设备"
 - [ ] 组已创建并在 Kiro 控制台分配了订阅,API key 生成开关已打开
 - [ ] `users.csv` 已填好用户名
 
@@ -162,7 +162,7 @@ user03,
 
 - CloudShell 只保留 `$HOME` 目录(1 GB)。Chrome 装在系统目录,会话回收后会丢失,重新打开 CloudShell 时需再执行一次第 2 步的 `dnf install`。`export` 的环境变量只对当前标签页有效,新开标签页或重新连接后需重新执行,并重做「执行前检查」
 - 约 20~30 分钟无操作会断开会话,用户较多时注意保持窗口活动,断开后重跑即可(已完成的行会跳过)
-- 用完删除 `~/kiro-key-gen` 下的 csv、`out/`、`profiles/`,它们含密码、API key 和登录态
+- 用完删除 `~/kiro-key-gen` 下的 csv、`out/`、`profiles/`,它们含密码、TOTP 密钥、API key 和登录态
 
 ## 执行前检查
 
@@ -225,7 +225,7 @@ node gen.js users.csv --only u1 --force    # 已有 key 也重新生成(覆盖 c
 ```
 
 其它参数: `--gap 秒`(用户间隔,默认 15,实际 1~2 倍随机)、`--name 前缀`(key 名称前缀,默认 apikey)。
-用户开了 TOTP MFA 时,把 base32 密钥填到 `totpSecret` 列。
+用户开了 TOTP MFA 时,把 base32 密钥填到 `totpSecret` 列(第 1 步自动注册的会自己写进去)。
 
 Kiro 控制台按 Kiro profile 所在区域分站: `region` 列为 `eu-central-1` 时打开 `eu-central-1.app.kiro.dev`,其它区域打开 `app.kiro.dev`。Kiro profile 与 Identity Center 不在同一区域时,用环境变量 `KIRO_CONSOLE_URL` 指定(如 `export KIRO_CONSOLE_URL=https://eu-central-1.app.kiro.dev`)。
 
@@ -233,7 +233,7 @@ Kiro 控制台按 Kiro profile 所在区域分站: `region` 列为 `eu-central-1
 
 ## 产出
 
-- 输入的 csv: 第 1 步写入 `password`、`startUrl`、`region`,第 2 步写入 `group`,第 3 步写入 `apiKey`
+- 输入的 csv: 第 1 步写入 `password`、`startUrl`、`region`(自动注册 TOTP 时还有 `totpSecret`),第 2 步写入 `group`,第 3 步写入 `apiKey`
 - `out/keys.csv`: 生成 key 的历史记录(username,label,apiKey,createdAt),`--force` 覆盖后旧 key 仍可在这里找到
 - `out/error-*.png`: 失败时的页面截图
 - `profiles/<用户>/`: 第 3 步的浏览器登录态,重跑时免登录
@@ -243,7 +243,10 @@ Kiro 控制台按 Kiro profile 所在区域分站: `region` 列为 `eu-central-1
 | 报错 | 原因 |
 |---|---|
 | 区域 xxx 没有 IAM Identity Center 实例 | `AWS_REGION` 不是 Identity Center 所在区域 |
-| 登录要求注册 MFA 设备 | Identity Center 的 MFA 设置要求首次登录注册设备 |
+| 注册 MFA: 页面上找不到验证器密钥 / 找不到验证码输入框 等 | 自动注册 TOTP 时页面结构和脚本预期不同(这部分按 AWS 文档的界面文字写,没在真实页面验证过),加 `--headed` 观察 |
+| 注册 MFA: 没有"验证器应用"选项 | IdC 只允许安全密钥类 MFA,要在 IdC 设置里允许 Authenticator apps |
+| 登录要求邮件验证码 | IdC 的 MFA 设为"邮件验证码",脚本不支持 |
+| 登录要求 MFA 验证码,但该用户没有 totpSecret | 用户已注册过 MFA 设备,csv 里没有它的密钥:在 IdC 控制台删掉该用户的 MFA 设备后重跑 |
 | 该用户没有 Kiro 订阅(No profiles available) | 用户不在已分配订阅的组里,或订阅还没生效(刚给组分配订阅时需等待一段时间,10~15 分钟后重跑) |
 | 创建 key 被拒: API key limit exceeded | 该用户的 API key 数量已达上限,先在 Kiro 控制台删除旧 key |
 
@@ -253,7 +256,9 @@ Kiro 控制台按 Kiro profile 所在区域分站: `region` 列为 `eu-central-1
 - `lib/csv.js`: csv 读写,保留注释行,只改目标单元格,原子写入,权限 600
 - `lib/aws-cli.js`: 调用 AWS CLI、查询 Identity Center 实例和用户/组 ID
 - `lib/cli.js`: 参数解析和用法打印
+- `lib/totp.js`: TOTP 计算(RFC 6238)和从页面文字里找密钥
+- `test/`: `npm test`。TOTP 用 RFC 6238 的测试向量;首次登录流程用一个假门户页面跑,需要 Playwright 自带的 Chromium(没有就跳过)
 
 ## 安全
 
-csv、`out/`、`profiles/` 都含密码、API key 或登录态,已在 `.gitignore` 中排除。请妥善保管,用完删除。
+csv、`out/`、`profiles/` 都含密码、TOTP 密钥、API key 或登录态,已在 `.gitignore` 中排除。请妥善保管,用完删除。

@@ -7,7 +7,8 @@
   "scripts": {
     "create-users": "node create-users.js",
     "add-to-group": "node add-to-group.js",
-    "gen-keys": "node gen.js"
+    "gen-keys": "node gen.js",
+    "test": "node --test test/"
   },
   "engines": {
     "node": ">=18"

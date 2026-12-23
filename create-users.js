@@ -7,13 +7,15 @@
 //   对 csv 中 password 列为空的每个用户:
 //     1. 调用 identitystore CreateUser 创建用户(已存在则复用)
 //     2. 以管理员身份打开 Identity Center 控制台,对该用户"重置密码 -> 生成一次性密码"
-//     3. 用一次性密码首次登录 AWS access portal,设置一个随机强密码
+//     3. 用一次性密码首次登录 AWS access portal,设置一个随机强密码;
+//        门户要求注册 MFA 设备时,自动注册验证器应用(TOTP),密钥写进该行 totpSecret 列
 //     4. 把密码写回该行 password 列,并补上 startUrl、region 两列
 //   下一步: node add-to-group.js users.csv --group 组名
 //   --headed  显示浏览器窗口,便于观察排错
 //   --gap     用户之间的间隔秒数,默认 3
 //
-// users.csv 首行为表头,必填 username;可选 email,givenName,familyName,displayName,password。
+// users.csv 首行为表头,必填 username;可选 email,givenName,familyName,displayName,password,totpSecret。
+// 已注册过 TOTP 的用户重跑时,门户会要验证码,用该行 totpSecret 计算。
 // email 不填时用 <username>@example.invalid 占位(不会真正发信)。
 // 管理员凭证走 AWS CLI 默认凭证链(AWS_PROFILE 等),区域用 AWS_REGION,
 // 需要 sso:ListInstances、identitystore:*User*、以及控制台重置密码所需权限。
@@ -26,6 +28,7 @@ const { chromium } = require('playwright');
 const { loadCsv } = require('./lib/csv');
 const { aws, REGION, identityCenter, lookupId } = require('./lib/aws-cli');
 const { parseArgs, usage, sleep } = require('./lib/cli');
+const { totp, secondsLeft, findSecret } = require('./lib/totp');
 
 const OUT = path.join(__dirname, 'out');
 
@@ -102,8 +105,110 @@ async function generateOtp(page, consoleHome, instanceShortId, userId) {
   return otp;
 }
 
-// 门户: 用户名 -> 一次性密码 -> 设置新密码 -> 回到门户首页
-async function firstLogin(browser, portalUrl, username, otp, newPassword) {
+// 门户 MFA 页的文字和元素(按 AWS 文档 "Registering your device for MFA" 的界面文字写,未在真实页面验证)
+const MFA = {
+  registerPage: /register (an )?mfa device|choose (your )?mfa device type/i,
+  authApp: /authenticator app/i,
+  setupPage: /set up (the |your )?authenticator app|show secret key|assign mfa/i,
+  showSecret: /show secret key/i,
+  registered: /(device|authenticator app) (is |was )?(successfully )?registered|friendly name/i,
+  codePrompt: /(mfa|authenticator|verification) code/i,
+  email: /email/i,
+};
+const CODE_INPUT = [
+  (p) => p.getByLabel(/authenticator code|mfa code|verification code/i),
+  (p) => p.locator('input[autocomplete="one-time-code"], input[name*="code" i], input[name*="mfa" i]'),
+  (p) => p.getByRole('textbox', { name: /code/i }),
+];
+
+async function firstVisible(page, candidates, timeout) {
+  const deadline = Date.now() + timeout;
+  do {
+    for (const mk of candidates) {
+      const loc = mk(page).first();
+      if (await loc.isVisible().catch(() => false)) return loc;
+    }
+    await page.waitForTimeout(250);
+  } while (Date.now() < deadline);
+  return null;
+}
+
+async function clickFirst(page, candidates, timeout, what) {
+  const el = await firstVisible(page, candidates, timeout);
+  if (!el) throw new Error(`注册 MFA: 找不到${what}`);
+  await el.click();
+}
+
+// 点了按钮之后,等这一页的文字消失(最多 15 秒),免得下一轮把同一页再处理一遍
+const waitGone = (page, re) => page.waitForFunction(([src, flags]) => !new RegExp(src, flags).test(document.body.innerText),
+  [re.source, re.flags], { timeout: 15000 }).catch(() => {});
+
+// 处理门户的一页 MFA,返回 true 表示处理了一页,false 表示不是 MFA 页。
+//   注册页: 选"验证器应用" -> 显示密钥 -> mfa.onSecret(密钥) -> 算码 -> Assign MFA。
+//          密钥在提交前就交给 onSecret 存起来,提交后哪一步失败,重跑时都能答验证码页。
+//   验证码页(已注册过): 用 mfa.knownSecret 算码提交。
+async function handleMfa(page, body, mfa) {
+  if (MFA.setupPage.test(body)) {
+    const show = await firstVisible(page, [
+      (p) => p.getByRole('button', { name: MFA.showSecret }),
+      (p) => p.getByRole('link', { name: MFA.showSecret }),
+      (p) => p.getByText(MFA.showSecret),
+    ], 5000);
+    if (show) await show.click();
+    mfa.shown = true; // 页面上有密钥(或二维码),出错时不截图
+    await page.waitForTimeout(500);
+    // 逐个元素取文字: 整页 innerText 会把相邻的行内元素连成一串,密钥两头会粘上别的字
+    const texts = await page.evaluate(() => [
+      ...[...document.querySelectorAll('[href^="otpauth:"],[value^="otpauth:"],[data-otpauth]')]
+        .map((e) => e.getAttribute('href') || e.getAttribute('value') || e.getAttribute('data-otpauth') || ''),
+      ...[...document.querySelectorAll('input,textarea')].map((e) => e.value || ''),
+      ...[...document.querySelectorAll('body *')].filter((e) => !e.children.length).map((e) => e.textContent || ''),
+    ]);
+    const secret = findSecret(texts);
+    if (!secret) throw new Error('注册 MFA: 页面上找不到验证器密钥');
+    mfa.onSecret(secret);
+    if (secondsLeft() < 5) await page.waitForTimeout(secondsLeft() * 1000 + 500); // 窗口快到头,等下一个
+    const code = await firstVisible(page, CODE_INPUT, 10000);
+    if (!code) throw new Error('注册 MFA: 找不到验证码输入框');
+    await code.fill(totp(secret));
+    await clickFirst(page, [(p) => p.getByRole('button', { name: /^(assign mfa|register mfa( device)?|continue|next|submit|verify)$/i })], 5000, ' Assign MFA 按钮');
+    await waitGone(page, MFA.setupPage);
+    return true;
+  }
+  if (MFA.registerPage.test(body)) {
+    const app = await firstVisible(page, [
+      (p) => p.getByRole('radio', { name: MFA.authApp }),
+      (p) => p.getByLabel(MFA.authApp),
+      (p) => p.getByText(MFA.authApp),
+    ], 5000);
+    if (!app) throw new Error('注册 MFA: 没有"验证器应用"选项(IdC 可能只允许安全密钥)');
+    await app.check({ force: true }).catch(() => app.click());
+    await clickFirst(page, [(p) => p.getByRole('button', { name: /^(next|continue)$/i })], 5000, ' Next 按钮');
+    await waitGone(page, MFA.registerPage);
+    return true;
+  }
+  if (MFA.registered.test(body)) {
+    const done = await firstVisible(page, [(p) => p.getByRole('button', { name: /^(done|continue|skip|save|close)$/i })], 2000);
+    if (done) { await done.click(); await waitGone(page, MFA.registered); return true; }
+    return false;
+  }
+  if (MFA.codePrompt.test(body)) {
+    const code = await firstVisible(page, CODE_INPUT, 1000);
+    if (!code) return false;
+    if (!mfa.knownSecret) {
+      if (MFA.email.test(body)) throw new Error('登录要求邮件验证码(IdC 的 MFA 设为"邮件验证码"),本工具不支持');
+      throw new Error('登录要求 MFA 验证码,但该用户没有 totpSecret');
+    }
+    await code.fill(totp(mfa.knownSecret));
+    await clickFirst(page, [(p) => p.getByRole('button', { name: /^(sign in|continue|submit|verify|next)$/i })], 3000, '验证码页的提交按钮');
+    await waitGone(page, MFA.codePrompt);
+    return true;
+  }
+  return false;
+}
+
+// 门户: 用户名 -> 一次性密码 -> 设置新密码 -> (注册 MFA) -> 回到门户首页
+async function firstLogin(browser, portalUrl, username, otp, newPassword, mfa) {
   const ctx = await browser.newContext({ locale: 'en-US' });
   const page = await ctx.newPage();
   try {
@@ -117,7 +222,13 @@ async function firstLogin(browser, portalUrl, username, otp, newPassword) {
     await pwd.fill(otp);
     await page.getByRole('button', { name: /^(sign in|next|continue)$/i }).first().click();
 
-    await page.getByRole('button', { name: /set new password/i }).waitFor({ timeout: 30000 });
+    // 通常接着是"设置新密码"页; 门户若先要 MFA,先处理 MFA
+    const setBtn = page.getByRole('button', { name: /set new password/i });
+    for (const until = Date.now() + 60000; !(await setBtn.isVisible().catch(() => false));) {
+      if (Date.now() > until) throw new Error('一次性密码登录后没出现"设置新密码"页');
+      const body = await page.locator('body').innerText().catch(() => '');
+      if (!(await handleMfa(page, body, mfa))) await page.waitForTimeout(500);
+    }
     // 新密码页刚出现时会重新渲染,稍等并逐个确认填进去了
     await page.waitForTimeout(1500);
     for (const label of [/^new password$/i, /^confirm new password$/i]) {
@@ -127,19 +238,19 @@ async function firstLogin(browser, portalUrl, username, otp, newPassword) {
     }
     await page.getByRole('button', { name: /set new password/i }).click();
 
-    // 成功后回到 .../start/#/ ;若被要求注册 MFA 设备则无法自动完成
-    const deadline = Date.now() + 60000;
+    // 成功后回到 .../start/#/ ;门户要求注册 MFA 设备时,自动注册验证器应用
+    const deadline = Date.now() + 120000;
     while (Date.now() < deadline) {
       if (/\/start\/#\/?$/.test(page.url())) return;
       const body = await page.locator('body').innerText().catch(() => '');
-      if (/register.*mfa|mfa device|authenticator app/i.test(body)) throw new Error('登录要求注册 MFA 设备,请在 Identity Center 设置中把 MFA 改为"允许用户在没有注册 MFA 设备时登录"或关闭后重试');
       if (/invalid password|doesn't meet|does not meet/i.test(body)) throw new Error('新密码被拒绝(不符合密码策略)');
-      await page.waitForTimeout(1000);
+      if (!(await handleMfa(page, body, mfa))) await page.waitForTimeout(1000);
     }
-    throw new Error(`设置新密码后未回到门户首页,停在: ${page.url()}`);
+    throw new Error(`设置新密码后未回到门户首页,停在: ${page.url().split(/[?#]/)[0]}`);
   } catch (e) {
     fs.mkdirSync(OUT, { recursive: true, mode: 0o700 });
-    await page.screenshot({ path: path.join(OUT, `error-portal-${username}-${Date.now()}.png`), fullPage: true }).catch(() => {});
+    // 注册 MFA 的页面上有密钥和二维码,不截图
+    if (!mfa.shown) await page.screenshot({ path: path.join(OUT, `error-portal-${username}-${Date.now()}.png`), fullPage: true }).catch(() => {});
     throw e;
   } finally {
     await ctx.close().catch(() => {});
@@ -177,7 +288,9 @@ async function main() {
       const userId = ensureUser(storeId, row);
       const otp = await generateOtp(admin, consoleHome, instanceShortId, userId);
       const password = randomPassword();
-      await firstLogin(browser, portalUrl, row.username, otp, password);
+      const mfa = { knownSecret: row.totpSecret };
+      mfa.onSecret = (s) => { set(row, 'totpSecret', s); mfa.knownSecret = s; };
+      await firstLogin(browser, portalUrl, row.username, otp, password, mfa);
       set(row, 'password', password);
       console.log(`[${row.username}] 成功`);
       summary.ok.push(row.username);
@@ -195,4 +308,6 @@ async function main() {
   if (summary.ok.length) next();
 }
 
-main().catch((e) => { console.error(e.message); process.exit(1); });
+module.exports = { firstLogin }; // 给 test/ 用
+
+if (require.main === module) main().catch((e) => { console.error(e.message); process.exit(1); });
