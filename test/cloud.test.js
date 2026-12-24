@@ -18,7 +18,8 @@ test('browserArgs: 只有 KKG_CLOUD=1 才加云上参数,不改传入的数组',
     assert.strictEqual(cloudMode(), true);
     const args = browserArgs(base);
     assert.deepStrictEqual(args, [...base, ...CLOUD_ARGS]);
-    for (const a of ['--no-sandbox', '--disable-dev-shm-usage']) assert.ok(args.includes(a), a);
+    assert.ok(args.includes('--disable-dev-shm-usage'));
+    assert.ok(!args.includes('--no-sandbox'), 'cloud mode must keep the Chromium sandbox enabled');
     assert.deepStrictEqual(base, ['--window-size=1280,900']);
   } finally {
     if (saved === undefined) delete process.env.KKG_CLOUD; else process.env.KKG_CLOUD = saved;

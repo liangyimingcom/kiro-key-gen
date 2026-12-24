@@ -29,7 +29,7 @@ const { loadCsv } = require('./lib/csv');
 const { aws, REGION, identityCenter, lookupId } = require('./lib/aws-cli');
 const { parseArgs, usage, sleep } = require('./lib/cli');
 const { totp, secondsLeft, findSecret } = require('./lib/totp');
-const { cloudMode, browserArgs } = require('./lib/cloud');
+const { cloudMode, browserArgs, restrictCloudBrowser } = require('./lib/cloud');
 
 const OUT = path.join(__dirname, 'out');
 
@@ -211,6 +211,7 @@ async function handleMfa(page, body, mfa) {
 // 门户: 用户名 -> 一次性密码 -> 设置新密码 -> (注册 MFA) -> 回到门户首页
 async function firstLogin(browser, portalUrl, username, otp, newPassword, mfa) {
   const ctx = await browser.newContext({ locale: 'en-US' });
+  await restrictCloudBrowser(ctx);
   const page = await ctx.newPage();
   try {
     await page.goto(portalUrl);
@@ -279,7 +280,9 @@ async function main() {
 
   const browser = await chromium.launch({ headless: !opts.headed, channel: process.env.KIRO_BROWSER_CHANNEL || 'chrome',
     args: browserArgs([]) });
-  const admin = await (await browser.newContext({ locale: 'en-US', viewport: { width: 1400, height: 900 } })).newPage();
+  const adminContext = await browser.newContext({ locale: 'en-US', viewport: { width: 1400, height: 900 } });
+  await restrictCloudBrowser(adminContext);
+  const admin = await adminContext.newPage();
   await admin.goto(await consoleSigninUrl(consoleHome));
   await admin.waitForLoadState('networkidle').catch(() => {});
 

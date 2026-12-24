@@ -22,7 +22,7 @@ const { chromium } = require('playwright');
 const { loadCsv } = require('./lib/csv');
 const { parseArgs, usage, sleep } = require('./lib/cli');
 const { totp } = require('./lib/totp');
-const { cloudMode, browserArgs } = require('./lib/cloud');
+const { cloudMode, browserArgs, restrictCloudBrowser } = require('./lib/cloud');
 
 // Kiro 控制台按 Kiro profile 所在区域分站: us-east-1 为 app.kiro.dev,eu-central-1 为 eu-central-1.app.kiro.dev
 // 默认按 csv 的 region 列选择,可用环境变量 KIRO_CONSOLE_URL 覆盖(Kiro profile 与 Identity Center 不在同一区域时)
@@ -93,17 +93,18 @@ async function clickIf(page, candidates, timeout) {
 const onConsole = (page) => KIRO_HOST.test(page.url()) && !/\/signin/.test(page.url());
 
 // 每个用户一份浏览器配置目录,登录态可复用,重跑时免登录
-function launch(user, headed) {
+async function launch(user, headed) {
   const dir = path.join(PROFILES, user.replace(/[^\w.@-]/g, '_'));
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  return chromium.launchPersistentContext(dir, {
+  const context = await chromium.launchPersistentContext(dir, {
     headless: !headed,
     channel: process.env.KIRO_BROWSER_CHANNEL || 'chrome', // 默认用本机 Google Chrome
     viewport: null,
     locale: 'en-US',
-    ignoreDefaultArgs: ['--enable-automation'],
-    args: browserArgs(['--disable-blink-features=AutomationControlled', '--window-size=1280,900']),
+    args: browserArgs(['--window-size=1280,900']),
   });
+  await restrictCloudBrowser(context);
+  return context;
 }
 
 // Kiro 登录页 -> 填 Start URL -> Identity Center 用户名/密码 -> (MFA) -> 授权 -> 回到控制台
@@ -171,20 +172,35 @@ async function deleteKeyByLabel(page, label, acct) {
   if (!onConsole(page)) throw new Error('清理旧 key 时登录失效');
   const rows = page.locator('tr,[role="row"]');
   const n = await rows.count();
+  const empty = typeof page.getByText === 'function'
+    ? await page.getByText(/no api keys|no keys|you have not created/i).first().isVisible({ timeout: 1500 }).catch(() => false)
+    : false;
+  if (n === 0 && !empty) throw new Error('无法识别 API keys 页面(subscription_ui_changed)');
+  const hits = [];
   for (let i = 0; i < n; i++) {
     const row = rows.nth(i);
     const text = await row.innerText().catch(() => '');
-    if (!text.split(/\s+/).includes(label)) continue;
-    const del = row.getByRole('button', { name: /delete|remove|revoke/i }).first();
-    if (!(await del.isVisible().catch(() => false))) throw new Error('旧 key 在页面上,但找不到删除按钮(subscription_ui_changed)');
-    await del.click();
-    const confirm = page.getByRole('dialog').getByRole('button', { name: /delete|remove|revoke|confirm/i }).first();
-    if (!(await confirm.isVisible({ timeout: 5000 }).catch(() => false))) throw new Error('旧 key 删除确认框已变化(subscription_ui_changed)');
-    await confirm.click();
-    await row.waitFor({ state: 'detached', timeout: 15000 }).catch(() => {});
-    return true;
+    if (text.split(/\s+/).includes(label)) hits.push(row);
   }
-  return false;
+  if (hits.length > 1) throw new Error('发现多个同名 key(subscription_ui_changed)');
+  if (hits.length === 0) return false;
+  const row = hits[0];
+  const del = row.getByRole('button', { name: /delete|remove|revoke/i }).first();
+  if (!(await del.isVisible().catch(() => false))) throw new Error('旧 key 在页面上,但找不到删除按钮(subscription_ui_changed)');
+  await del.click();
+  const confirm = page.getByRole('dialog').getByRole('button', { name: /delete|remove|revoke|confirm/i }).first();
+  if (!(await confirm.isVisible({ timeout: 5000 }).catch(() => false))) throw new Error('旧 key 删除确认框已变化(subscription_ui_changed)');
+  await confirm.click();
+  await row.waitFor({ state: 'detached', timeout: 15000 });
+  if (typeof page.reload === 'function') {
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    const after = page.locator('tr,[role="row"]');
+    for (let i = 0; i < await after.count(); i++) {
+      const text = await after.nth(i).innerText().catch(() => '');
+      if (text.split(/\s+/).includes(label)) throw new Error('删除后 key 仍在页面上(key_cleanup_not_confirmed)');
+    }
+  }
+  return true;
 }
 
 async function createKey(page, label, acct) {
