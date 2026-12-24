@@ -210,7 +210,7 @@ async function handleMfa(page, body, mfa) {
 
 // 门户: 用户名 -> 一次性密码 -> 设置新密码 -> (注册 MFA) -> 回到门户首页
 async function firstLogin(browser, portalUrl, username, otp, newPassword, mfa) {
-  const ctx = await browser.newContext({ locale: 'en-US' });
+  const ctx = await browser.newContext({ locale: 'en-US', serviceWorkers: 'block' });
   await restrictCloudBrowser(ctx);
   const page = await ctx.newPage();
   try {
@@ -279,8 +279,8 @@ async function main() {
   if (!todo.length) return next();
 
   const browser = await chromium.launch({ headless: !opts.headed, channel: process.env.KIRO_BROWSER_CHANNEL || 'chrome',
-    args: browserArgs([]) });
-  const adminContext = await browser.newContext({ locale: 'en-US', viewport: { width: 1400, height: 900 } });
+    chromiumSandbox: true, args: browserArgs([]) });
+  const adminContext = await browser.newContext({ locale: 'en-US', viewport: { width: 1400, height: 900 }, serviceWorkers: 'block' });
   await restrictCloudBrowser(adminContext);
   const admin = await adminContext.newPage();
   await admin.goto(await consoleSigninUrl(consoleHome));

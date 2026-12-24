@@ -97,6 +97,8 @@ async function launch(user, headed) {
   const dir = path.join(PROFILES, user.replace(/[^\w.@-]/g, '_'));
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const context = await chromium.launchPersistentContext(dir, {
+    chromiumSandbox: true,
+    serviceWorkers: 'block',
     headless: !headed,
     channel: process.env.KIRO_BROWSER_CHANNEL || 'chrome', // 默认用本机 Google Chrome
     viewport: null,
@@ -183,7 +185,7 @@ async function deleteKeyByLabel(page, label, acct) {
     if (text.split(/\s+/).includes(label)) hits.push(row);
   }
   if (hits.length > 1) throw new Error('发现多个同名 key(subscription_ui_changed)');
-  if (hits.length === 0) return false;
+  if (hits.length === 0) throw new Error('API keys 页面有行但找不到目标 key(key_cleanup_not_confirmed)');
   const row = hits[0];
   const del = row.getByRole('button', { name: /delete|remove|revoke/i }).first();
   if (!(await del.isVisible().catch(() => false))) throw new Error('旧 key 在页面上,但找不到删除按钮(subscription_ui_changed)');
@@ -194,8 +196,14 @@ async function deleteKeyByLabel(page, label, acct) {
   await row.waitFor({ state: 'detached', timeout: 15000 });
   if (typeof page.reload === 'function') {
     await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForLoadState('networkidle').catch(() => {});
     const after = page.locator('tr,[role="row"]');
-    for (let i = 0; i < await after.count(); i++) {
+    const afterCount = await after.count();
+    const emptyAfter = typeof page.getByText === 'function'
+      ? await page.getByText(/no api keys|no keys|you have not created/i).first().isVisible({ timeout: 1500 }).catch(() => false)
+      : false;
+    if (afterCount === 0 && !emptyAfter) throw new Error('删除后 API keys 页面未确认渲染(key_cleanup_not_confirmed)');
+    for (let i = 0; i < afterCount; i++) {
       const text = await after.nth(i).innerText().catch(() => '');
       if (text.split(/\s+/).includes(label)) throw new Error('删除后 key 仍在页面上(key_cleanup_not_confirmed)');
     }
