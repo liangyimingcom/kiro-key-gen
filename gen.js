@@ -4,6 +4,7 @@
 // 第 3 步: 为 csv 中的每个 IAM Identity Center 用户登录 Kiro 控制台,生成 1 把 API key(浏览器自动化)。
 //
 // 用法: node gen.js users.csv [--force] [--only u1,u2] [--headed] [--gap 秒] [--name 前缀]
+//   云上幂等: --exact-name --name <确定名称> --replace-existing,重试时先删同名旧 key 再建。
 //   对 csv 中 apiKey 列为空的每个用户: 登录 app.kiro.dev -> 新建 1 把 API key -> 写回该行 apiKey 列。
 //   --force   apiKey 已有值也重新生成(覆盖)
 //   --only    只处理指定用户名,逗号分隔
@@ -164,6 +165,28 @@ async function login(page, acct) {
   throw new Error(`登录 90 秒未完成,停在: ${page.url()}`);
 }
 
+async function deleteKeyByLabel(page, label, acct) {
+  await page.goto(consoleUrl(acct) + '/settings/api-keys', { waitUntil: 'domcontentloaded' });
+  await page.waitForLoadState('networkidle').catch(() => {});
+  if (!onConsole(page)) throw new Error('清理旧 key 时登录失效');
+  const rows = page.locator('tr,[role="row"]');
+  const n = await rows.count();
+  for (let i = 0; i < n; i++) {
+    const row = rows.nth(i);
+    const text = await row.innerText().catch(() => '');
+    if (!text.split(/\s+/).includes(label)) continue;
+    const del = row.getByRole('button', { name: /delete|remove|revoke/i }).first();
+    if (!(await del.isVisible().catch(() => false))) throw new Error('旧 key 在页面上,但找不到删除按钮(subscription_ui_changed)');
+    await del.click();
+    const confirm = page.getByRole('dialog').getByRole('button', { name: /delete|remove|revoke|confirm/i }).first();
+    if (!(await confirm.isVisible({ timeout: 5000 }).catch(() => false))) throw new Error('旧 key 删除确认框已变化(subscription_ui_changed)');
+    await confirm.click();
+    await row.waitFor({ state: 'detached', timeout: 15000 }).catch(() => {});
+    return true;
+  }
+  return false;
+}
+
 async function createKey(page, label, acct) {
   await page.goto(consoleUrl(acct) + '/settings/api-keys', { waitUntil: 'domcontentloaded' });
   await page.waitForLoadState('networkidle').catch(() => {});
@@ -232,9 +255,14 @@ async function main() {
     const page = ctx.pages()[0] || await ctx.newPage();
     try {
       await login(page, acct);
-      const label = `${opts.name || 'apikey'}-${acct.username}-${new Date().toISOString().slice(0, 10)}`;
+      const label = opts['exact-name'] ? String(opts.name || '') : `${opts.name || 'apikey'}-${acct.username}-${new Date().toISOString().slice(0, 10)}`;
+      if (!label || !/^[A-Za-z0-9._:-]{1,120}$/.test(label)) throw new Error('key 名称不合法');
+      // 云上幂等: 上次页面已建 key、但 Secrets Manager 写失败时,值无法再次读取。
+      // 重试先按同一确定名称删掉旧 key,再创建,不会不断消耗每人 10 把的额度。
+      if (cloudMode() && opts['replace-existing']) await deleteKeyByLabel(page, label, acct);
       const apiKey = await createKey(page, label, acct);
       set(acct, 'apiKey', apiKey);
+      set(acct, 'keyLabel', label);
       // 追加一份历史记录,--force 覆盖 csv 时旧 key 仍可在这里找到(云上模式不写: 旧 key 在调用方自己的存储里)
       if (!cloudMode()) {
         const hist = path.join(OUT, 'keys.csv');
@@ -261,4 +289,6 @@ async function main() {
   process.exitCode = summary.failed.length ? 1 : 0;
 }
 
-main().catch((e) => { console.error(e.message); process.exit(1); });
+if (require.main === module) main().catch((e) => { console.error(e.message); process.exit(1); });
+
+module.exports = { login, createKey, deleteKeyByLabel, launch, consoleUrl };

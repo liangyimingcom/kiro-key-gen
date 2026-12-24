@@ -29,6 +29,7 @@ const { loadCsv } = require('./lib/csv');
 const { aws, REGION, identityCenter, lookupId } = require('./lib/aws-cli');
 const { parseArgs, usage, sleep } = require('./lib/cli');
 const { totp, secondsLeft, findSecret } = require('./lib/totp');
+const { cloudMode, browserArgs } = require('./lib/cloud');
 
 const OUT = path.join(__dirname, 'out');
 
@@ -65,8 +66,8 @@ function ensureUser(storeId, row) {
 }
 
 // 用当前 CLI 凭证换一个控制台登录链接(联合登录),免去手工登录和 MFA
-async function consoleSigninUrl(dest) {
-  let c = JSON.parse(execFileSync('aws', ['configure', 'export-credentials', '--format', 'process'], { encoding: 'utf8' }));
+async function consoleSigninUrl(dest, credentials) {
+  let c = credentials || JSON.parse(execFileSync('aws', ['configure', 'export-credentials', '--format', 'process'], { encoding: 'utf8' }));
   if (!c.SessionToken) { // IAM 用户长期密钥: 先换成联合令牌
     const policy = JSON.stringify({ Version: '2012-10-17', Statement: [{ Effect: 'Allow', Action: ['sso:*', 'sso-directory:*', 'identitystore:*'], Resource: '*' }] });
     const t = aws('sts', 'get-federation-token', '--name', 'create-users', '--policy', policy, '--duration-seconds', '3600').Credentials;
@@ -250,7 +251,7 @@ async function firstLogin(browser, portalUrl, username, otp, newPassword, mfa) {
   } catch (e) {
     fs.mkdirSync(OUT, { recursive: true, mode: 0o700 });
     // 注册 MFA 的页面上有密钥和二维码,不截图
-    if (!mfa.shown) await page.screenshot({ path: path.join(OUT, `error-portal-${username}-${Date.now()}.png`), fullPage: true }).catch(() => {});
+    if (!mfa.shown && !cloudMode()) await page.screenshot({ path: path.join(OUT, `error-portal-${username}-${Date.now()}.png`), fullPage: true }).catch(() => {});
     throw e;
   } finally {
     await ctx.close().catch(() => {});
@@ -276,7 +277,8 @@ async function main() {
   const next = () => console.log(`\n下一步: node add-to-group.js ${file} --group <组名>`);
   if (!todo.length) return next();
 
-  const browser = await chromium.launch({ headless: !opts.headed, channel: process.env.KIRO_BROWSER_CHANNEL || 'chrome' });
+  const browser = await chromium.launch({ headless: !opts.headed, channel: process.env.KIRO_BROWSER_CHANNEL || 'chrome',
+    args: browserArgs([]) });
   const admin = await (await browser.newContext({ locale: 'en-US', viewport: { width: 1400, height: 900 } })).newPage();
   await admin.goto(await consoleSigninUrl(consoleHome));
   await admin.waitForLoadState('networkidle').catch(() => {});
@@ -296,7 +298,7 @@ async function main() {
       summary.ok.push(row.username);
     } catch (e) {
       fs.mkdirSync(OUT, { recursive: true, mode: 0o700 });
-      await admin.screenshot({ path: path.join(OUT, `error-console-${row.username}-${Date.now()}.png`) }).catch(() => {});
+      if (!cloudMode()) await admin.screenshot({ path: path.join(OUT, `error-console-${row.username}-${Date.now()}.png`) }).catch(() => {});
       console.error(`[${row.username}] 失败: ${e.message}`);
       summary.failed.push({ username: row.username, error: e.message });
     }
@@ -308,6 +310,6 @@ async function main() {
   if (summary.ok.length) next();
 }
 
-module.exports = { firstLogin }; // 给 test/ 用
+module.exports = { firstLogin, consoleSigninUrl, generateOtp, randomPassword }; // 云上 A 方案和 test/ 用
 
 if (require.main === module) main().catch((e) => { console.error(e.message); process.exit(1); });
