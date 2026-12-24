@@ -4,6 +4,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const { CLOUD_ARGS, cloudMode, browserArgs } = require('../lib/cloud');
+const { login } = require('../gen');
 
 test('browserArgs: 只有 KKG_CLOUD=1 才加云上参数,不改传入的数组', () => {
   const saved = process.env.KKG_CLOUD;
@@ -24,4 +25,9 @@ test('browserArgs: 只有 KKG_CLOUD=1 才加云上参数,不改传入的数组',
   } finally {
     if (saved === undefined) delete process.env.KKG_CLOUD; else process.env.KKG_CLOUD = saved;
   }
+});
+
+test('login: 已有会话不算本次完成 MFA', async () => {
+  const page = { goto: async () => {}, waitForLoadState: async () => {}, url: () => 'https://app.kiro.dev/' };
+  assert.deepStrictEqual(await login(page, {}), { mfaVerified: false });
 });

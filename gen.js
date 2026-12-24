@@ -113,7 +113,7 @@ async function launch(user, headed) {
 async function login(page, acct) {
   await page.goto(consoleUrl(acct) + '/signin', { waitUntil: 'domcontentloaded' });
   await page.waitForLoadState('networkidle').catch(() => {});
-  if (onConsole(page)) return; // 已登录
+  if (onConsole(page)) return { mfaVerified: false }; // 已登录，当前调用没有 MFA 证据
 
   if (!acct.startUrl) throw new Error('缺少 Start URL(csv 的 startUrl 列或环境变量 IDC_START_URL)');
   if (!(await find(page, SEL.startUrl, 3000))) {
@@ -151,13 +151,15 @@ async function login(page, acct) {
 
   // 之后可能依次出现 MFA、授权确认,循环处理直到回到控制台
   const deadline = Date.now() + 90000;
+  let mfaVerified = false;
   while (Date.now() < deadline) {
-    if (onConsole(page)) return;
+    if (onConsole(page)) return { mfaVerified };
     const mfa = await find(page, SEL.mfaCode, 1000);
     if (mfa) {
       if (!acct.totpSecret) throw new Error('登录要求 MFA 验证码,但该用户没有填 totpSecret');
       await mfa.fill(totp(acct.totpSecret));
       await clickIf(page, SEL.mfaSubmit, 3000);
+      mfaVerified = true;
       await page.waitForTimeout(2000);
       continue;
     }
