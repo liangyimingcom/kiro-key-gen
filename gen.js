@@ -21,6 +21,7 @@ const { chromium } = require('playwright');
 const { loadCsv } = require('./lib/csv');
 const { parseArgs, usage, sleep } = require('./lib/cli');
 const { totp } = require('./lib/totp');
+const { cloudMode, browserArgs } = require('./lib/cloud');
 
 // Kiro 控制台按 Kiro profile 所在区域分站: us-east-1 为 app.kiro.dev,eu-central-1 为 eu-central-1.app.kiro.dev
 // 默认按 csv 的 region 列选择,可用环境变量 KIRO_CONSOLE_URL 覆盖(Kiro profile 与 Identity Center 不在同一区域时)
@@ -100,7 +101,7 @@ function launch(user, headed) {
     viewport: null,
     locale: 'en-US',
     ignoreDefaultArgs: ['--enable-automation'],
-    args: ['--disable-blink-features=AutomationControlled', '--window-size=1280,900'],
+    args: browserArgs(['--disable-blink-features=AutomationControlled', '--window-size=1280,900']),
   });
 }
 
@@ -234,16 +235,22 @@ async function main() {
       const label = `${opts.name || 'apikey'}-${acct.username}-${new Date().toISOString().slice(0, 10)}`;
       const apiKey = await createKey(page, label, acct);
       set(acct, 'apiKey', apiKey);
-      // 追加一份历史记录,--force 覆盖 csv 时旧 key 仍可在这里找到
-      const hist = path.join(OUT, 'keys.csv');
-      if (!fs.existsSync(hist)) fs.writeFileSync(hist, 'username,label,apiKey,createdAt\n', { mode: 0o600 });
-      fs.appendFileSync(hist, `${acct.username},${label},${apiKey},${new Date().toISOString()}\n`);
+      // 追加一份历史记录,--force 覆盖 csv 时旧 key 仍可在这里找到(云上模式不写: 旧 key 在调用方自己的存储里)
+      if (!cloudMode()) {
+        const hist = path.join(OUT, 'keys.csv');
+        if (!fs.existsSync(hist)) fs.writeFileSync(hist, 'username,label,apiKey,createdAt\n', { mode: 0o600 });
+        fs.appendFileSync(hist, `${acct.username},${label},${apiKey},${new Date().toISOString()}\n`);
+      }
       console.log(`[${acct.username}] 成功  ${label}  ...${apiKey.slice(-4)}`);
       summary.ok.push(acct.username);
     } catch (e) {
-      const shot = path.join(OUT, `error-${acct.username}-${Date.now()}.png`);
-      await page.screenshot({ path: shot, fullPage: true }).catch(() => {});
-      console.error(`[${acct.username}] 失败: ${e.message}  截图: ${shot}`);
+      let shot = '';
+      if (!cloudMode()) {
+        const file = path.join(OUT, `error-${acct.username}-${Date.now()}.png`);
+        await page.screenshot({ path: file, fullPage: true }).catch(() => {});
+        shot = `  截图: ${file}`;
+      }
+      console.error(`[${acct.username}] 失败: ${e.message}${shot}`);
       summary.failed.push({ username: acct.username, error: e.message });
     } finally {
       await ctx.close().catch(() => {});

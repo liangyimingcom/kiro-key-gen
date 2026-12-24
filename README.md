@@ -231,6 +231,8 @@ Kiro 控制台按 Kiro profile 所在区域分站: `region` 列为 `eu-central-1
 
 只想给已有用户生成 key 时,可以跳过前两步:手工准备含 `username,password` 两列的 csv,并设置环境变量 `IDC_START_URL`(访问门户 URL,如 `https://d-xxxxxxxxxx.awsapps.com/start`)和 `IDC_REGION`。
 
+在容器里(如 AWS Fargate)跑 gen.js 时设 `KKG_CLOUD=1`(云上模式):Chrome 加 `--no-sandbox --disable-dev-shm-usage` 等参数(容器里没有 Chrome 沙箱,`/dev/shm` 也很小,所以只访问可信站点),失败时不截图,也不写 `out/keys.csv`。
+
 ## 产出
 
 - 输入的 csv: 第 1 步写入 `password`、`startUrl`、`region`(自动注册 TOTP 时还有 `totpSecret`),第 2 步写入 `group`,第 3 步写入 `apiKey`
