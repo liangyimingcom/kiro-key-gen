@@ -257,3 +257,7 @@ Kiro 控制台按 Kiro profile 所在区域分站: `region` 列为 `eu-central-1
 ## 安全
 
 csv、`out/`、`profiles/` 都含密码、API key 或登录态,已在 `.gitignore` 中排除。请妥善保管,用完删除。
+
+## 许可证
+
+本项目仅限私有和内部使用。完整条款见 [LICENSE](LICENSE)。

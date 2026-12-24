@@ -2,6 +2,7 @@
   "name": "kiro-key-gen",
   "version": "1.0.0",
   "private": true,
+  "license": "SEE LICENSE IN LICENSE",
   "description": "批量创建 IAM Identity Center 用户、加入组,并为每个用户生成 Kiro API key",
   "type": "commonjs",
   "scripts": {
